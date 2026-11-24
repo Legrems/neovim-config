@@ -1,9 +1,9 @@
 local custom_actions = {}
+local options -- forward-declared, used by grep_in_results for mappings
 local actions = require "telescope.actions"
 local lga_actions = require "telescope-live-grep-args.actions"
 local action_state = require "telescope.actions.state"
 local from_entry = require "telescope.from_entry"
-local scan = require "plenary.scandir"
 local pickers = require "telescope.pickers"
 local finders = require "telescope.finders"
 local make_entry = require "telescope.make_entry"
@@ -101,20 +101,6 @@ function custom_actions.multi_selection_vtab(prompt_bufnr)
   return custom_actions._multiopen(prompt_bufnr, "tabe", "tabe", "a", "loclist")
 end
 
-function custom_actions.set_extension(prompt_bufnr)
-  local current_input = action_state.get_current_line()
-
-  vim.ui.input({ prompt = "Search in extension: *." }, function(input)
-    if input == nil then
-      return
-    end
-
-    -- Close and reopen a prompt with the same input
-    actions.close(prompt_bufnr)
-    builtin.live_grep { default_text = current_input, type_filter = input }
-  end)
-end
-
 function custom_actions.to_live_grep_args(prompt_bufnr)
   local current_input = action_state.get_current_line()
 
@@ -123,91 +109,183 @@ function custom_actions.to_live_grep_args(prompt_bufnr)
   require("telescope").extensions.live_grep_args.live_grep_args { default_text = current_input }
 end
 
-function custom_actions.set_folders(prompt_bufnr)
-  local current_input = action_state.get_current_line()
+-- Scoped pickers: <C-f> (grep), <C-g> (filename), <C-e> (extension), <C-d> (folder) work from any of these pickers
+-- and restrict the next picker to the files of the current results.
+-- Each new picker gets them again, so they can be chained.
 
-  local data = {}
-  scan.scan_dir(vim.loop.cwd(), {
-    hidden = true,
-    only_dirs = true,
-    respect_gitignore = true,
-    on_insert = function(entry)
-      table.insert(data, entry .. "/")
-    end,
-  })
-  table.insert(data, 1, "./")
-
-  actions.close(prompt_bufnr)
-  -- Create a new picker with Telescope to select folders we want to filter in
-  pickers
-    .new({
-      prompt_title = 'Select folders for current ("' .. current_input .. '") search',
-      finder = finders.new_table { results = data, entry_maker = make_entry.gen_from_file {} },
-      previewer = conf.file_previewer {},
-      sorter = conf.file_sorter {},
-      attach_mappings = function(prompt_bufnr2)
-        action_set.select:replace(function()
-          local current_picker = action_state.get_current_picker(prompt_bufnr2)
-
-          local dirs = {}
-          local selections = current_picker:get_multi_selection()
-          if vim.tbl_isempty(selections) then
-            table.insert(dirs, action_state.get_selected_entry().value)
-          else
-            for _, selection in ipairs(selections) do
-              table.insert(dirs, selection.value)
-            end
-          end
-
-          actions.close(prompt_bufnr2)
-          builtin.live_grep { default_text = current_input, search_dirs = dirs }
-        end)
-        return true
-      end,
-    })
-    :find()
-end
-
-function custom_actions.set_files(prompt_bufnr)
-  local current_input = action_state.get_current_line()
-  local find_command = { "rg", "--files", "--color=never", "--no-heading" }
-  actions.close(prompt_bufnr)
-  if current_input ~= "" then
-    find_command = { "rg", "--color=never", "--no-heading", "-l", current_input }
+-- Files of the multi-selection, or of every current result if nothing is selected
+local function collect_files(prompt_bufnr)
+  local picker = action_state.get_current_picker(prompt_bufnr)
+  local entries = picker:get_multi_selection()
+  if vim.tbl_isempty(entries) then
+    entries = {}
+    for entry in picker.manager:iter() do
+      table.insert(entries, entry)
+    end
   end
 
-  local opts = {
-    entry_maker = make_entry.gen_from_file(),
-    find_command = find_command,
-  }
+  if vim.tbl_isempty(entries) and picker:_get_prompt() == "" then
+    return vim.fn.systemlist { "rg", "--files", "--color=never" }, ""
+  end
 
-  print(vim.inspect(find_command))
-  -- Create a new picker with Telescope to select files we want to filter in
+  local files, seen = {}, {}
+  for _, entry in ipairs(entries) do
+    -- vimgrep entries: filename / file entries: value
+    local file = entry.filename or entry.value
+    if type(file) == "string" and not seen[file] then
+      seen[file] = true
+      table.insert(files, file)
+    end
+  end
+  return files, picker:_get_prompt()
+end
+
+local function attach_picker_mappings(map, picker_name)
+  for mode, maps in pairs(options.pickers[picker_name].mappings) do
+    for key, fn in pairs(maps) do
+      map(mode, key, fn)
+    end
+  end
+end
+
+-- Grep restricted to `files`.
+-- builtin.live_grep shows nothing on an empty prompt, so use a custom one:
+-- empty prompt -> first line of each file, otherwise a regular grep.
+-- `use_args`: parse the prompt like live_grep_args ("pattern" --flags ...)
+local function grep_picker(files, title, default_text, use_args)
+  local command_generator = function(prompt)
+    local args = vim.deepcopy(conf.vimgrep_arguments)
+    if not prompt or prompt == "" then
+      vim.list_extend(args, { "--max-count=1", "--", "^" })
+    elseif use_args then
+      local lga_opts = options.extensions.live_grep_args
+      vim.list_extend(args, require("telescope-live-grep-args.prompt_parser").parse(prompt, lga_opts.auto_quoting))
+    else
+      vim.list_extend(args, { "--", prompt })
+    end
+    return vim.list_extend(args, files)
+  end
+
+  local opts = { cwd = vim.loop.cwd() }
   pickers
     .new(opts, {
-      prompt_title = 'Select files for current ("' .. current_input .. '") search',
-      __locations_input = true,
-      finder = finders.new_oneshot_job(find_command, opts),
+      prompt_title = title .. (use_args and " [args]" or ""),
+      default_text = default_text,
+      finder = finders.new_job(command_generator, make_entry.gen_from_vimgrep(opts), nil, opts.cwd),
       previewer = conf.grep_previewer(opts),
-      sorter = conf.file_sorter(opts),
-      attach_mappings = function(prompt_bufnr2)
-        actions.select_default:replace(function()
-          local current_picker = action_state.get_current_picker(prompt_bufnr2)
+      sorter = require("telescope.sorters").highlighter_only(opts),
+      attach_mappings = function(prompt_bufnr, map)
+        vim.b[prompt_bufnr].scoped = true
+        attach_picker_mappings(map, "live_grep")
 
-          local files = {}
-          local selections = current_picker:get_multi_selection()
-          if vim.tbl_isempty(selections) then
-            local entry = action_state.get_selected_entry()
-            table.insert(files, entry.value)
-          else
-            for _, selection in ipairs(selections) do
-              table.insert(files, selection.value)
+        if use_args then
+          -- Same mappings as live_grep_args (<C-k> quotes the prompt)
+          for mode, maps in pairs(options.extensions.live_grep_args.mappings) do
+            for key, fn in pairs(maps) do
+              map(mode, key, fn)
+            end
+          end
+        else
+          -- <C-k>: switch to live_grep_args mode, same files, same prompt
+          map("i", "<C-k>", function()
+            local line = action_state.get_current_line()
+            actions.close(prompt_bufnr)
+            grep_picker(files, title, line, true)
+          end)
+        end
+        return true
+      end,
+    })
+    :find()
+end
+
+-- Fuzzy filename search restricted to `files`
+local function files_picker(files, title, default_text)
+  local opts = {}
+  pickers
+    .new(opts, {
+      prompt_title = title,
+      default_text = default_text,
+      finder = finders.new_table { results = files, entry_maker = make_entry.gen_from_file(opts) },
+      previewer = conf.file_previewer(opts),
+      sorter = conf.file_sorter(opts),
+      attach_mappings = function(prompt_bufnr, map)
+        vim.b[prompt_bufnr].scoped = true
+        attach_picker_mappings(map, "find_files")
+        return true
+      end,
+    })
+    :find()
+end
+
+local function scoped(open_picker, label)
+  return function(prompt_bufnr)
+    local files, query = collect_files(prompt_bufnr)
+    if vim.tbl_isempty(files) then
+      return
+    end
+    actions.close(prompt_bufnr)
+    open_picker(files, string.format('%s in %d file(s) (from "%s")', label, #files, query))
+  end
+end
+
+custom_actions.grep_in_results = scoped(grep_picker, "Grep")
+custom_actions.files_in_results = scoped(files_picker, "Files")
+
+-- Pick group(s) (extension, folder, ...) among `files`, then reopen `open_picker`
+-- restricted to the files of the selected groups, keeping the query.
+-- `group_of(file)` returns the list of groups a file belongs to.
+local function group_picker(files, query, open_picker, label, group_title, group_of, describe)
+  local by_group, groups = {}, {}
+  for _, file in ipairs(files) do
+    for _, group in ipairs(group_of(file)) do
+      if not by_group[group] then
+        by_group[group] = {}
+        table.insert(groups, group)
+      end
+      table.insert(by_group[group], file)
+    end
+  end
+  table.sort(groups, function(a, b)
+    return #by_group[a] > #by_group[b] or (#by_group[a] == #by_group[b] and a < b)
+  end)
+
+  pickers
+    .new({}, {
+      prompt_title = string.format('%s in %d file(s) (from "%s")', group_title, #files, query),
+      finder = finders.new_table {
+        results = groups,
+        entry_maker = function(group)
+          return {
+            value = group,
+            ordinal = group,
+            display = string.format("%-40s %d", group, #by_group[group]),
+          }
+        end,
+      },
+      sorter = conf.generic_sorter {},
+      attach_mappings = function(prompt_bufnr)
+        actions.select_default:replace(function()
+          local picker = action_state.get_current_picker(prompt_bufnr)
+          local selected = picker:get_multi_selection()
+          if vim.tbl_isempty(selected) then
+            selected = { action_state.get_selected_entry() }
+          end
+
+          -- Union of the selected groups (a file can be in several folders)
+          local filtered, seen, names = {}, {}, {}
+          for _, entry in ipairs(selected) do
+            table.insert(names, entry.value)
+            for _, file in ipairs(by_group[entry.value]) do
+              if not seen[file] then
+                seen[file] = true
+                table.insert(filtered, file)
+              end
             end
           end
 
-          -- Close the preview picker and select a new one, restricted to the files selected
-          actions.close(prompt_bufnr2)
-          builtin.live_grep { default_text = current_input, search_dirs = files }
+          actions.close(prompt_bufnr)
+          open_picker(filtered, string.format("%s in %d file(s) (%s)", label, #filtered, describe(names)), query)
         end)
         return true
       end,
@@ -215,7 +293,63 @@ function custom_actions.set_files(prompt_bufnr)
     :find()
 end
 
-local options = {
+local function extension_of(file)
+  local ext = vim.fn.fnamemodify(file, ":e")
+  return { ext ~= "" and ext or "(none)" }
+end
+
+-- Every ancestor folder of a file: "a/b/c.lua" -> { "a/", "a/b/" }
+local function folders_of(file)
+  local folders, path = {}, ""
+  local parts = vim.split(file, "/", { plain = true })
+  for i = 1, #parts - 1 do
+    path = path .. parts[i] .. "/"
+    table.insert(folders, path)
+  end
+  return #folders > 0 and folders or { "./" }
+end
+
+-- <C-e>: extensions among the current results
+local function extension_in_results(open_picker, label)
+  return function(prompt_bufnr)
+    local files, query = collect_files(prompt_bufnr)
+    if vim.tbl_isempty(files) then
+      return
+    end
+    actions.close(prompt_bufnr)
+    group_picker(files, query, open_picker, label, "Extensions", extension_of, function(names)
+      return "*." .. table.concat(names, ", *.")
+    end)
+  end
+end
+
+-- <C-d>: folders. From live_grep/find_files: every folder of the project.
+-- From a scoped picker (after a <C-f>/<C-g>/<C-e>/<C-d>): only folders of the current results.
+local function folder_in_results(open_picker, label)
+  return function(prompt_bufnr)
+    local files, query
+    if vim.b[prompt_bufnr].scoped then
+      files, query = collect_files(prompt_bufnr)
+    else
+      files = vim.fn.systemlist { "rg", "--files", "--color=never" }
+      query = action_state.get_current_picker(prompt_bufnr):_get_prompt()
+    end
+    if vim.tbl_isempty(files) then
+      return
+    end
+    actions.close(prompt_bufnr)
+    group_picker(files, query, open_picker, label, "Folders", folders_of, function(names)
+      return table.concat(names, ", ")
+    end)
+  end
+end
+
+custom_actions.grep_extension_in_results = extension_in_results(grep_picker, "Grep")
+custom_actions.files_extension_in_results = extension_in_results(files_picker, "Files")
+custom_actions.grep_folder_in_results = folder_in_results(grep_picker, "Grep")
+custom_actions.files_folder_in_results = folder_in_results(files_picker, "Files")
+
+options = {
   defaults = {
     vimgrep_arguments = {
       "rg",
@@ -294,7 +428,11 @@ local options = {
           ["<C-v>"] = custom_actions.multi_selection_vsplit,
           ["<C-X>"] = custom_actions.multi_selection_split,
           ["<C-T>"] = custom_actions.multi_selection_tab,
-          -- ["<C-e>"] = custom_actions.set_extension_files,
+          -- Scoped search inside the current results: grep / filename / extension
+          ["<C-f>"] = custom_actions.grep_in_results,
+          ["<C-g>"] = custom_actions.files_in_results,
+          ["<C-e>"] = custom_actions.files_extension_in_results,
+          ["<C-d>"] = custom_actions.files_folder_in_results,
         },
         n = i,
       },
@@ -312,10 +450,11 @@ local options = {
           -- To quote prompt -> Pass to live_grep_args
           ["<C-k>"] = custom_actions.to_live_grep_args,
 
-          -- Search for files/folder/extensions
-          ["<C-f>"] = custom_actions.set_files,
-          ["<C-g>"] = custom_actions.set_folders,
-          ["<C-e>"] = custom_actions.set_extension,
+          -- Scoped search inside the current results: grep / filename / extension
+          ["<C-f>"] = custom_actions.grep_in_results,
+          ["<C-g>"] = custom_actions.files_in_results,
+          ["<C-e>"] = custom_actions.grep_extension_in_results,
+          ["<C-d>"] = custom_actions.grep_folder_in_results,
         },
         n = i,
       },
@@ -344,6 +483,12 @@ local options = {
           -- Quote prompt, for passing parameters to vimgrep
           -- ["<C-k>"] = lga_actions.quote_prompt { prefix = "test" },
           ["<C-k>"] = lga_actions.quote_prompt { prefix = "test" },
+
+          -- Scoped search inside the current results: grep / filename / extension / folder
+          ["<C-f>"] = custom_actions.grep_in_results,
+          ["<C-g>"] = custom_actions.files_in_results,
+          ["<C-e>"] = custom_actions.grep_extension_in_results,
+          ["<C-d>"] = custom_actions.grep_folder_in_results,
         },
       },
     },
