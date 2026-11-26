@@ -32,6 +32,7 @@ M.ui = {
       "%=",
       "lsp_msg",
       "%=",
+      "quickfix",
       "diagnostics",
       "lsp",
       "cwd",
@@ -54,6 +55,25 @@ M.ui = {
         end
 
         return "%#St_file#  " .. vim.fn.expand "%:.:h" .. " /"
+      end,
+      -- Current position / total in the quickfix and location lists (hidden when empty)
+      quickfix = function()
+        local parts = {}
+
+        local qf = vim.fn.getqflist { idx = 0, size = 0 }
+        if qf.size > 0 then
+          table.insert(parts, string.format("QF %d/%d", qf.idx, qf.size))
+        end
+
+        local ll = vim.fn.getloclist(vim.g.statusline_winid or 0, { idx = 0, size = 0 })
+        if ll.size > 0 then
+          table.insert(parts, string.format("LL %d/%d", ll.idx, ll.size))
+        end
+
+        if #parts == 0 then
+          return ""
+        end
+        return "%#St_file# " .. table.concat(parts, "  ") .. " "
       end,
     },
   },
