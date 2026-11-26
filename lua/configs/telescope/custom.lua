@@ -81,7 +81,7 @@ local diffview_commit = function(prompt_bufnr, _)
 end
 
 -- like `git lg`: <hash> <author initials> <date> <subject>
-local commit_log_args = { "log", "--pretty=format:%h%x09%an%x09%ad%x09%s", "--date=format:%Y-%m-%d %H:%M" }
+local commit_log_args = { "log", "--pretty=tformat:%h%x09%an%x09%ad%x09%s", "--date=format:%Y-%m-%d %H:%M" }
 
 local initials = function(name)
   local out = ""
